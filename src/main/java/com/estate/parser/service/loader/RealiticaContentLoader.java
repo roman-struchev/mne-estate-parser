@@ -359,7 +359,7 @@ public class RealiticaContentLoader implements IContentLoader {
             }
             // realitica answers ~1 in 4 requests with an empty error (seen: 404), at any pace, and Chrome shows its own
             // error page; the next request usually works. First retry right away (on top of the rate limit), then back off
-            var chromeError = chromeErrorCode(html);
+            var chromeError = BrowserPages.chromeErrorCode(html);
             if (chromeError != null) {
                 long backoff = (LOAD_ATTEMPTS - attempts) * 2_000L;
                 log.info("{} for {}, retrying in +{} ms (attempts left: {})", chromeError, url, backoff, attempts - 1);
@@ -380,17 +380,6 @@ public class RealiticaContentLoader implements IContentLoader {
             Thread.sleep(5_000);
             return jsonpGetWrapper(url, attempts - 1);
         }
-    }
-
-    private static final java.util.regex.Pattern CHROME_ERROR_CODE = java.util.regex.Pattern.compile("\"errorCode\":\"([^\"]*)\"");
-
-    // Chrome's own error page (HTTP error with an empty body, network error): returns its code, or null for a real page
-    private static String chromeErrorCode(String html) {
-        if (!html.contains("main-frame-error") && !html.contains("\"errorCode\"")) {
-            return null;
-        }
-        var m = CHROME_ERROR_CODE.matcher(html);
-        return m.find() && !m.group(1).isEmpty() ? m.group(1) : "Chrome error page";
     }
 
     private static boolean isChallenge(String html) {

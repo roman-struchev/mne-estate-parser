@@ -55,8 +55,9 @@ public class EstitorContentLoader implements IContentLoader {
 
     @Override
     public boolean isCanBeDeleted(String sourceId) {
+        // null = the page failed to load (estitor answers 403 to this server): that says nothing about the ad, keep it
         var attributesMap = loadAdAttributes(sourceId, 1);
-        return attributesMap == null || attributesMap.isEmpty();
+        return attributesMap != null && attributesMap.isEmpty();
     }
 
     @SneakyThrows
