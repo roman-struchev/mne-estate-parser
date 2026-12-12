@@ -357,17 +357,19 @@ public class RealiticaContentLoader implements IContentLoader {
                 Thread.sleep(BLOCKED_PAUSE_MS);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-            // realitica answers ~1 in 4 requests with an empty 404, at any pace; the next request usually works.
-            // First retry right away (on top of the rate limit), then back off: +2 s, +4 s, +6 s
-            if (html.contains("HTTP ERROR 404")) {
+            // realitica answers ~1 in 4 requests with an empty error (seen: 404), at any pace, and Chrome shows its own
+            // error page; the next request usually works. First retry right away (on top of the rate limit), then back off
+            var chromeError = chromeErrorCode(html);
+            if (chromeError != null) {
                 long backoff = (LOAD_ATTEMPTS - attempts) * 2_000L;
-                log.debug("Random 404 for {}, retrying in +{} ms (attempts left: {})", url, backoff, attempts - 1);
+                log.info("{} for {}, retrying in +{} ms (attempts left: {})", chromeError, url, backoff, attempts - 1);
                 Thread.sleep(backoff);
                 return jsonpGetWrapper(url, attempts - 1);
             }
             // Any other non-realitica page would read as a deleted ad, so it must not get through
             if (!html.contains("rea_confirmDelete")) {
-                log.warn("Not a realitica page for {} (title '{}'), retrying (attempts left: {})", url, Selenide.title(), attempts - 1);
+                log.warn("Not a realitica page for {} (title '{}', text '{}'), retrying (attempts left: {})", url, Selenide.title(),
+                        StringUtils.abbreviate(Jsoup.parse(html).text(), 200), attempts - 1);
                 Thread.sleep(5_000);
                 return jsonpGetWrapper(url, attempts - 1);
             }
@@ -378,6 +380,17 @@ public class RealiticaContentLoader implements IContentLoader {
             Thread.sleep(5_000);
             return jsonpGetWrapper(url, attempts - 1);
         }
+    }
+
+    private static final java.util.regex.Pattern CHROME_ERROR_CODE = java.util.regex.Pattern.compile("\"errorCode\":\"([^\"]*)\"");
+
+    // Chrome's own error page (HTTP error with an empty body, network error): returns its code, or null for a real page
+    private static String chromeErrorCode(String html) {
+        if (!html.contains("main-frame-error") && !html.contains("\"errorCode\"")) {
+            return null;
+        }
+        var m = CHROME_ERROR_CODE.matcher(html);
+        return m.find() && !m.group(1).isEmpty() ? m.group(1) : "Chrome error page";
     }
 
     private static boolean isChallenge(String html) {
