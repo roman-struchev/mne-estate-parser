@@ -6,15 +6,17 @@ import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import com.codeborne.selenide.Selenide;
+import com.codeborne.selenide.WebDriverRunner;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
+import org.openqa.selenium.WebDriverException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -35,6 +37,14 @@ public class EstitorContentLoader implements IContentLoader {
 
     @Override
     public List<String> loadAndSave() {
+        try {
+            return loadAndSaveAll();
+        } finally {
+            closeBrowser();
+        }
+    }
+
+    private List<String> loadAndSaveAll() {
         var searches = List.of(
                 baseUrl + "/me-en/real-estates/purpose-rent",
                 baseUrl + "/me-en/real-estates/purpose-sale"
@@ -55,8 +65,13 @@ public class EstitorContentLoader implements IContentLoader {
 
     @Override
     public boolean isCanBeDeleted(String sourceId) {
-        // null = the page failed to load (estitor answers 403 to this server): that says nothing about the ad, keep it
-        var attributesMap = loadAdAttributes(sourceId, 1);
+        // null = the page failed to load (e.g. Cloudflare denies this IP): that says nothing about the ad, keep it
+        // The ad's URL holds its type and city besides the id, so take it from the DB
+        var ad = adRepository.findBySourceIdAndSourceCode(sourceId, getSourceName());
+        if (ad == null || ad.getSourceLink() == null) {
+            return false;
+        }
+        var attributesMap = loadAdAttributes(ad.getSourceLink(), 1);
         return attributesMap != null && attributesMap.isEmpty();
     }
 
@@ -108,12 +123,17 @@ public class EstitorContentLoader implements IContentLoader {
             }
             var attributesMap = new LinkedHashMap<String, String>();
             var mapper = new ObjectMapper();
-            String jsonLd = doc.select("script[type=application/ld+json]")
+            var jsonLdOpt = doc.select("script[type=application/ld+json]")
                     .stream()
                     .map(Element::html)
                     .filter(text -> text.contains("\"RealEstateListing\""))
-                    .findFirst()
-                    .orElseThrow(() -> new IllegalStateException("RealEstateListing JSON-LD not found"));
+                    .findFirst();
+            if (jsonLdOpt.isEmpty()) {
+                // The page loaded but has no listing: the ad is gone
+                log.info("No listing on {} (title '{}')", url, doc.title());
+                return attributesMap;
+            }
+            String jsonLd = jsonLdOpt.get();
 
             JsonNode root = mapper.readTree(jsonLd);
             JsonNode listing = StreamSupport.stream(root.path("@graph").spliterator(), false)
@@ -242,8 +262,14 @@ public class EstitorContentLoader implements IContentLoader {
 
     private long lastRequestTime = 0;
     private static final long RATE_LIMIT_MS = 1000;
-    private static final long RATE_LIMIT_JITTER_MS = 1000;
+    private static final long RATE_LIMIT_JITTER_MS = 500;
+    private static final long CHALLENGE_TIMEOUT_MS = 30_000;
 
+    /**
+     * Load a page in the browser (estitor.com is behind Cloudflare, a plain HTTP client gets 403).
+     * The returned document's location is the browser's final URL (after redirects).
+     * Null if the page could not be loaded, including when Cloudflare denies this IP.
+     */
     @SneakyThrows
     private synchronized Document jsoupGet(String url, int attempts) {
         if (attempts <= 0) {
@@ -251,26 +277,55 @@ public class EstitorContentLoader implements IContentLoader {
             return null;
         }
 
-        long now = System.currentTimeMillis();
-        long jitter = (long) (Math.random() * RATE_LIMIT_JITTER_MS);
-        long wait = lastRequestTime + RATE_LIMIT_MS + jitter - now;
+        long wait = lastRequestTime + RATE_LIMIT_MS + (long) (Math.random() * RATE_LIMIT_JITTER_MS) - System.currentTimeMillis();
         if (wait > 0) {
             Thread.sleep(wait);
         }
         lastRequestTime = System.currentTimeMillis();
 
         try {
-            return Jsoup.connect(url)
-                    .userAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .timeout(30_000)
-                    .get();
-        } catch (IOException e) {
-            log.warn("Can't load page {}, attempts left {}", url, attempts - 1, e);
-            Thread.sleep(3_000);
+            Selenide.open(url);
+            // The Cloudflare check ("Just a moment...") solves itself in a real browser
+            var html = WebDriverRunner.source();
+            long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
+            while (isChallenge(html) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(250);
+                html = WebDriverRunner.source();
+            }
+            if (isChallenge(html)) {
+                log.warn("Cloudflare check not passed for {}, restarting browser (attempts left: {})", url, attempts - 1);
+                Selenide.closeWebDriver();
+                return jsoupGet(url, attempts - 1);
+            }
+            // Cloudflare "Access denied": this IP is blocked, retrying won't help
+            if (html.contains("cf-error-details")) {
+                log.error("Cloudflare denies access to {} from this IP: '{}'", url, Selenide.title());
+                return null;
+            }
+            var chromeError = BrowserPages.chromeErrorCode(html);
+            if (chromeError != null) {
+                log.warn("{} for {}, retrying (attempts left: {})", chromeError, url, attempts - 1);
+                Thread.sleep(3_000);
+                return jsoupGet(url, attempts - 1);
+            }
+            return Jsoup.parse(html, WebDriverRunner.url());
+        } catch (WebDriverException e) {
+            log.warn("Browser failed on {}, restarting it (attempts left: {}): {}", url, attempts - 1, e.getClass().getSimpleName());
+            Selenide.closeWebDriver();
+            Thread.sleep(5_000);
             return jsoupGet(url, attempts - 1);
         }
+    }
+
+    // Cloudflare check page; matched by markup, its title depends on the browser language.
+    // (not "challenge-platform": Cloudflare injects that script into normal pages too)
+    private static boolean isChallenge(String html) {
+        return html.contains("_cf_chl_opt");
+    }
+
+    @Override
+    public void closeBrowser() {
+        Selenide.closeWebDriver();
     }
 
     private String extractTypeFromName(String name) {
