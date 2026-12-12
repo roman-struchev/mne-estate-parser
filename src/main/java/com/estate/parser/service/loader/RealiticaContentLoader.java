@@ -208,6 +208,9 @@ public class RealiticaContentLoader implements IContentLoader {
             log.info("Loading ad {}", id);
 
             var doc = jsonpGetWrapper(baseUrl + "/en/listing/" + id, LOAD_ATTEMPTS);
+            if (doc == null) {
+                return null;
+            }
             var attributesMap = new LinkedHashMap<String, String>();
 
             var parentElements = doc.select("div");
@@ -315,8 +318,9 @@ public class RealiticaContentLoader implements IContentLoader {
     // Pause between page loads, counted from the start of the previous load (so the load time itself is included)
     private static final long RATE_LIMIT_MS = 1000;
     private static final long RATE_LIMIT_JITTER_MS = 500;
-    // 5 attempts: the random 404s alone fail all of them for ~0.1% of pages
     private static final int LOAD_ATTEMPTS = 5;
+    // Extra pause before each retry after an error page, on top of the rate limit
+    private static final long[] RETRY_PAUSES_MS = {0, 5_000, 15_000, 45_000};
     private static final long CHALLENGE_TIMEOUT_MS = 30_000;
     private static final long BLOCKED_PAUSE_MS = 5 * 60 * 1000;
 
@@ -357,11 +361,13 @@ public class RealiticaContentLoader implements IContentLoader {
                 Thread.sleep(BLOCKED_PAUSE_MS);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-            // realitica answers ~1 in 4 requests with an empty error (seen: 404), at any pace, and Chrome shows its own
-            // error page; the next request usually works. First retry right away (on top of the rate limit), then back off
+            // realitica answers ~1 in 4 requests with an empty error (404, sometimes 503) and Chrome shows its own
+            // error page. A single one passes on the next request; they also come in streaks of up to ~40 s,
+            // which the growing pause waits out
             var chromeError = BrowserPages.chromeErrorCode(html);
             if (chromeError != null) {
-                long backoff = (LOAD_ATTEMPTS - attempts) * 2_000L;
+                // no pause after the last attempt: there is no retry to wait for
+                long backoff = attempts > 1 ? RETRY_PAUSES_MS[Math.min(LOAD_ATTEMPTS - attempts, RETRY_PAUSES_MS.length - 1)] : 0;
                 log.info("{} for {}, retrying in +{} ms (attempts left: {})", chromeError, url, backoff, attempts - 1);
                 Thread.sleep(backoff);
                 return jsonpGetWrapper(url, attempts - 1);
