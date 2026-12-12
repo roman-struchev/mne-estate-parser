@@ -8,4 +8,8 @@ public interface IContentLoader {
     String getSourceName();
 
     boolean isCanBeDeleted(String sourceId);
+
+    // Release the browser the current thread used, if any
+    default void closeBrowser() {
+    }
 }

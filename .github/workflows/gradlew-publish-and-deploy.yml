@@ -91,6 +91,7 @@ jobs:
             export SMTP_PORT=${{ secrets.SMTP_PORT }}
             export SMTP_LOGIN=${{ secrets.SMTP_LOGIN }}
             export SMTP_PASSWORD="${{ secrets.SMTP_PASSWORD }}"
+            export SELENIDE_REMOTE="${{ secrets.SELENIDE_REMOTE }}"
             export PORT="11003"
             docker compose down
             docker compose pull

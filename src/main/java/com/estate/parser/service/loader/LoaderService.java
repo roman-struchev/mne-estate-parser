@@ -66,6 +66,8 @@ public class LoaderService {
             log.info("Finish removing");
         } catch (Exception e) {
             log.error("Error removing deprecated ads", e);
+        } finally {
+            contentLoaders.forEach(IContentLoader::closeBrowser);
         }
     }
 

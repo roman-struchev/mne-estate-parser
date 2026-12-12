@@ -6,14 +6,16 @@ import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import com.codeborne.selenide.Selenide;
+import com.codeborne.selenide.WebDriverRunner;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 import org.jsoup.parser.Tag;
+import org.openqa.selenium.WebDriverException;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.io.IOException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -36,6 +38,14 @@ public class RealiticaContentLoader implements IContentLoader {
 
     @Override
     public List<String> loadAndSave() {
+        try {
+            return loadAndSaveAll();
+        } finally {
+            closeBrowser();
+        }
+    }
+
+    private List<String> loadAndSaveAll() {
         var searchesByCitiesAndAreas = loadSearchesByCitiesAndAreas(baseUrl + "/rentals/Montenegro/", null);
         var searches = extractFlatSearchUrlList(searchesByCitiesAndAreas);
         return searches.stream()
@@ -55,8 +65,9 @@ public class RealiticaContentLoader implements IContentLoader {
 
     @Override
     public boolean isCanBeDeleted(String sourceId) {
+        // null = the page failed to load: that says nothing about the ad, keep it
         var attributesMap = loadAdAttributes(sourceId);
-        return attributesMap == null || attributesMap.isEmpty();
+        return attributesMap != null && attributesMap.isEmpty();
     }
 
     /**
@@ -69,7 +80,7 @@ public class RealiticaContentLoader implements IContentLoader {
     @SneakyThrows
     private Map<String, Object> loadSearchesByCitiesAndAreas(String rootUrl, String city) {
         var searches = new LinkedHashMap<String, Object>();
-        var pageDoc = jsonpGetWrapper(rootUrl, 3);
+        var pageDoc = jsonpGetWrapper(rootUrl, LOAD_ATTEMPTS);
         var areasElements = pageDoc.select("#search_col2 span.geosel");
 
         if (city != null) {
@@ -139,7 +150,7 @@ public class RealiticaContentLoader implements IContentLoader {
         while (curPage >= 0) {
             try {
                 var url = urlWithAds + "&cur_page=" + curPage;
-                var pageDoc = jsonpGetWrapper(url, 3);
+                var pageDoc = jsonpGetWrapper(url, LOAD_ATTEMPTS);
                 if (pageDoc == null) {
                     log.error("Failed to load page {} of {}, stopping", curPage + 1, urlWithAds);
                     break;
@@ -196,7 +207,7 @@ public class RealiticaContentLoader implements IContentLoader {
         try {
             log.info("Loading ad {}", id);
 
-            var doc = jsonpGetWrapper(baseUrl + "/en/listing/" + id, 3);
+            var doc = jsonpGetWrapper(baseUrl + "/en/listing/" + id, LOAD_ATTEMPTS);
             var attributesMap = new LinkedHashMap<String, String>();
 
             var parentElements = doc.select("div");
@@ -301,10 +312,18 @@ public class RealiticaContentLoader implements IContentLoader {
 
 
     private long lastRequestTime = 0;
+    // Pause between page loads, counted from the start of the previous load (so the load time itself is included)
     private static final long RATE_LIMIT_MS = 1000;
-    private static final long RATE_LIMIT_JITTER_MS = 1000;
-    private static final long RATE_LIMIT_403_MS = 5 * 60 * 1000; // 5 min after CloudFront block
+    private static final long RATE_LIMIT_JITTER_MS = 500;
+    // 5 attempts: the random 404s alone fail all of them for ~0.1% of pages
+    private static final int LOAD_ATTEMPTS = 5;
+    private static final long CHALLENGE_TIMEOUT_MS = 30_000;
+    private static final long BLOCKED_PAUSE_MS = 5 * 60 * 1000;
 
+    /**
+     * Load a page in the browser (realitica.com answers plain HTTP clients with an AWS WAF JS challenge).
+     * Returns null if the page could not be loaded.
+     */
     @SneakyThrows
     private synchronized Document jsonpGetWrapper(String url, int attempts) {
         if (attempts <= 0) {
@@ -312,55 +331,61 @@ public class RealiticaContentLoader implements IContentLoader {
             return null;
         }
 
-        // RATE LIMIT with jitter to look more human
-        long now = System.currentTimeMillis();
-        long jitter = (long) (Math.random() * RATE_LIMIT_JITTER_MS);
-        long wait = lastRequestTime + RATE_LIMIT_MS + jitter - now;
+        long wait = lastRequestTime + RATE_LIMIT_MS + (long) (Math.random() * RATE_LIMIT_JITTER_MS) - System.currentTimeMillis();
         if (wait > 0) {
             Thread.sleep(wait);
         }
         lastRequestTime = System.currentTimeMillis();
 
         try {
-            var result = Jsoup.connect(url)
-                    .userAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-                    .header("Accept-Language", "en-US,en;q=0.9")
-                    .header("Accept-Encoding", "gzip, deflate, br")
-                    .header("Cache-Control", "no-cache")
-                    .referrer("https://www.google.com")
-                    .timeout(30_000)
-                    .get();
-
-            // JS challenge (AWS WAF)
-            if (result.text().contains("JavaScript is disabled")) {
-                log.warn("JavaScript is disabled for {}, sleep 180 sec (attempts left: {})", url, attempts - 1);
-                Thread.sleep(180_000);
+            Selenide.open(url);
+            // The challenge page solves itself and reloads the requested page; only the first page of a session waits
+            var html = WebDriverRunner.source();
+            long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
+            while (isChallenge(html) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(250);
+                html = WebDriverRunner.source();
+            }
+            if (isChallenge(html)) {
+                log.warn("WAF challenge not solved for {}, restarting browser (attempts left: {})", url, attempts - 1);
+                Selenide.closeWebDriver();
                 return jsonpGetWrapper(url, attempts - 1);
             }
-
-            // Empty <body></body>
-            if (result.body().childrenSize() == 0) {
-                log.warn("Empty page for {}, sleep 180 sec (attempts left: {})", url, attempts - 1);
-                Thread.sleep(180_000);
+            if (html.contains("The request could not be satisfied") || html.contains("Request blocked")) {
+                log.warn("CloudFront blocked {}, sleeping {} min (attempts left: {})", url, BLOCKED_PAUSE_MS / 60000, attempts - 1);
+                Selenide.closeWebDriver();
+                Thread.sleep(BLOCKED_PAUSE_MS);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-
-            return result;
-        } catch (org.jsoup.HttpStatusException e) {
-            if (e.getStatusCode() == 403) {
-                log.warn("CloudFront 403 for {}, sleeping {} min before retry (attempts left: {})",
-                        url, RATE_LIMIT_403_MS / 60000, attempts - 1);
-                Thread.sleep(RATE_LIMIT_403_MS);
-            } else {
-                log.warn("HTTP {} for {}, attempts left {}", e.getStatusCode(), url, attempts - 1);
+            // realitica answers ~1 in 4 requests with an empty 404, at any pace; the next request usually works.
+            // First retry right away (on top of the rate limit), then back off: +2 s, +4 s, +6 s
+            if (html.contains("HTTP ERROR 404")) {
+                long backoff = (LOAD_ATTEMPTS - attempts) * 2_000L;
+                log.debug("Random 404 for {}, retrying in +{} ms (attempts left: {})", url, backoff, attempts - 1);
+                Thread.sleep(backoff);
+                return jsonpGetWrapper(url, attempts - 1);
+            }
+            // Any other non-realitica page would read as a deleted ad, so it must not get through
+            if (!html.contains("rea_confirmDelete")) {
+                log.warn("Not a realitica page for {} (title '{}'), retrying (attempts left: {})", url, Selenide.title(), attempts - 1);
                 Thread.sleep(5_000);
+                return jsonpGetWrapper(url, attempts - 1);
             }
-            return jsonpGetWrapper(url, attempts - 1);
-        } catch (IOException e) {
-            log.warn("Can't load page {}, attempts left {}", url, attempts - 1, e);
-            Thread.sleep(3_000);
+            return Jsoup.parse(html, url);
+        } catch (WebDriverException e) {
+            log.warn("Browser failed on {}, restarting it (attempts left: {}): {}", url, attempts - 1, e.getClass().getSimpleName());
+            Selenide.closeWebDriver();
+            Thread.sleep(5_000);
             return jsonpGetWrapper(url, attempts - 1);
         }
+    }
+
+    private static boolean isChallenge(String html) {
+        return html.contains("gokuProps") || html.contains("awsWafCookieDomainList");
+    }
+
+    @Override
+    public void closeBrowser() {
+        Selenide.closeWebDriver();
     }
 }
