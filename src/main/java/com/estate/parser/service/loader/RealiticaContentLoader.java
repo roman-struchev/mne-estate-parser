@@ -331,7 +331,9 @@ public class RealiticaContentLoader implements IContentLoader {
     private static final long BLOCKED_PAUSE_MS = 5 * 60 * 1000;
 
     /**
-     * Load a page in the browser (realitica.com answers plain HTTP clients with an AWS WAF JS challenge).
+     * Load a page through the browser (realitica.com answers plain HTTP clients with an AWS WAF JS challenge).
+     * The browser passes the challenge once by opening a page; then pages are fetched from that tab with fetch(),
+     * which carries the WAF cookie and downloads only the HTML: no scripts, ads or other page resources.
      * Returns null if the page could not be loaded.
      */
     @SneakyThrows
@@ -348,53 +350,76 @@ public class RealiticaContentLoader implements IContentLoader {
         lastRequestTime = System.currentTimeMillis();
 
         try {
-            Selenide.open(url);
-            // The challenge page solves itself and reloads the requested page; only the first page of a session waits
-            var html = WebDriverRunner.source();
-            long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
-            while (isChallenge(html) && System.currentTimeMillis() < deadline) {
-                Thread.sleep(250);
-                html = WebDriverRunner.source();
+            if (!WebDriverRunner.hasWebDriverStarted() || !WebDriverRunner.url().startsWith(baseUrl)) {
+                passChallenge(url);
+                return jsonpGetWrapper(url, attempts - 1);
             }
-            // A CAPTCHA means the WAF has flagged us: stop the whole run instead of hammering it
-            if (isChallenge(html) && html.toLowerCase().contains("captcha")) {
-                throw new BlockedException("realitica asks for a CAPTCHA on " + url + ", stopping");
-            }
-            if (isChallenge(html)) {
-                log.warn("WAF challenge not solved for {}, restarting browser (attempts left: {})", url, attempts - 1);
-                Selenide.closeWebDriver();
+
+            Map<String, Object> response = Selenide.executeAsyncJavaScript(FETCH_SCRIPT, url);
+            int status = ((Number) response.get("status")).intValue();
+            var html = (String) response.get("body");
+
+            // No WAF cookie yet or it expired: pass the check again by opening the page
+            if (status == 202 || isChallenge(html)) {
+                log.info("WAF check for {}, passing it in the browser (attempts left: {})", url, attempts - 1);
+                passChallenge(url);
                 return jsonpGetWrapper(url, attempts - 1);
             }
             if (html.contains("The request could not be satisfied") || html.contains("Request blocked")) {
                 log.warn("CloudFront blocked {}, sleeping {} min (attempts left: {})", url, BLOCKED_PAUSE_MS / 60000, attempts - 1);
-                Selenide.closeWebDriver();
                 Thread.sleep(BLOCKED_PAUSE_MS);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-            // realitica answers ~1 in 4 requests with an empty error (404, sometimes 503) and Chrome shows its own
-            // error page. A single one passes on the next request; they also come in streaks of up to ~40 s,
-            // which the growing pause waits out
-            var chromeError = BrowserPages.chromeErrorCode(html);
-            if (chromeError != null) {
+            // realitica answers ~1 in 4 requests with an empty error (404, sometimes 503). A single one passes on the
+            // next request; they also come in streaks of up to ~40 s, which the growing pause waits out
+            if (status != 200) {
                 // no pause after the last attempt: there is no retry to wait for
                 long backoff = attempts > 1 ? RETRY_PAUSES_MS[Math.min(LOAD_ATTEMPTS - attempts, RETRY_PAUSES_MS.length - 1)] : 0;
-                log.info("{} for {}, retrying in +{} ms (attempts left: {})", chromeError, url, backoff, attempts - 1);
+                log.info("HTTP {} for {}, retrying in +{} ms (attempts left: {})", status, url, backoff, attempts - 1);
                 Thread.sleep(backoff);
                 return jsonpGetWrapper(url, attempts - 1);
             }
             // Any other non-realitica page would read as a deleted ad, so it must not get through
             if (!html.contains("rea_confirmDelete")) {
-                log.warn("Not a realitica page for {} (title '{}', text '{}'), retrying (attempts left: {})", url, Selenide.title(),
+                log.warn("Not a realitica page for {} (text '{}'), retrying (attempts left: {})", url,
                         StringUtils.abbreviate(Jsoup.parse(html).text(), 200), attempts - 1);
                 Thread.sleep(5_000);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-            return Jsoup.parse(html, url);
+            return Jsoup.parse(html, (String) response.get("url"));
         } catch (WebDriverException e) {
             log.warn("Browser failed on {}, restarting it (attempts left: {}): {}", url, attempts - 1, e.getClass().getSimpleName());
             Selenide.closeWebDriver();
             Thread.sleep(5_000);
             return jsonpGetWrapper(url, attempts - 1);
+        }
+    }
+
+    // fetch() from the open realitica tab: same origin, so the WAF cookie goes along; redirects are followed
+    private static final String FETCH_SCRIPT = """
+            const done = arguments[arguments.length - 1];
+            fetch(arguments[0], {credentials: 'include'})
+                .then(r => r.text().then(body => done({status: r.status, url: r.url, body: body})))
+                .catch(e => done({status: -1, url: '', body: String(e)}));
+            """;
+
+    // Open the page in the tab: the WAF check solves itself and sets its cookie
+    @SneakyThrows
+    private void passChallenge(String url) {
+        Selenide.open(url);
+        var html = WebDriverRunner.source();
+        long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
+        while (isChallenge(html) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(250);
+            html = WebDriverRunner.source();
+        }
+        // A CAPTCHA means the WAF has flagged us: stop the whole run instead of hammering it
+        if (isChallenge(html) && html.toLowerCase().contains("captcha")) {
+            throw new BlockedException("realitica asks for a CAPTCHA on " + url + ", stopping");
+        }
+        if (isChallenge(html)) {
+            log.warn("WAF check not passed for {}, restarting browser", url);
+            Selenide.closeWebDriver();
         }
     }
 
