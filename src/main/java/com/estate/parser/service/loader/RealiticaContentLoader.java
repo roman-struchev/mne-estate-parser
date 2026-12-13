@@ -436,12 +436,6 @@ public class RealiticaContentLoader implements IContentLoader {
         }
     }
 
-    static class BlockedException extends RuntimeException {
-        BlockedException(String message) {
-            super(message);
-        }
-    }
-
     private static boolean isChallenge(String html) {
         return html.contains("gokuProps") || html.contains("awsWafCookieDomainList");
     }

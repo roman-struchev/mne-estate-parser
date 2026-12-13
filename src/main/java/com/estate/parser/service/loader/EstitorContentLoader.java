@@ -128,6 +128,8 @@ public class EstitorContentLoader implements IContentLoader {
                     var link = baseUrl + el.attr("href");
                     links.putIfAbsent(link, prices.get(idOf(link)));
                 });
+            } catch (BlockedException e) {
+                throw e;
             } catch (Exception e) {
                 log.error("Can't load page with ad, goes to sleep 1s: {}", urlWithAds, e);
                 Thread.sleep(1000);
@@ -207,6 +209,8 @@ public class EstitorContentLoader implements IContentLoader {
             attributesMap.put("Type", extractTypeFromName(listing.path("name").asText(null)));
 
             return attributesMap;
+        } catch (BlockedException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Can't load ad {}", url, e);
             Thread.sleep(1000);
@@ -266,6 +270,8 @@ public class EstitorContentLoader implements IContentLoader {
             log.info("Save stun {}", id);
 
             return adEntity;
+        } catch (BlockedException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Can't save stun {}", id, e);
             return null;
@@ -306,8 +312,9 @@ public class EstitorContentLoader implements IContentLoader {
     }
 
     private long lastRequestTime = 0;
-    private static final long RATE_LIMIT_MS = 1000;
-    private static final long RATE_LIMIT_JITTER_MS = 500;
+    // Slower than realitica: at ~1 request/s Cloudflare escalated its check every 30-60 pages
+    private static final long RATE_LIMIT_MS = 3000;
+    private static final long RATE_LIMIT_JITTER_MS = 1000;
     private static final long CHALLENGE_TIMEOUT_MS = 30_000;
 
     // the first page of a session also spends one on passing the Cloudflare check
@@ -386,9 +393,9 @@ public class EstitorContentLoader implements IContentLoader {
             log.error("Cloudflare denies access to {} from this IP: '{}'", url, Selenide.title());
             return false;
         }
+        // The check did not pass by itself (Cloudflare escalated to an interactive one): stop, don't work around it
         if (isChallenge(html)) {
-            log.warn("Cloudflare check not passed for {}, restarting browser", url);
-            Selenide.closeWebDriver();
+            throw new BlockedException("Cloudflare check not passed for " + url + ", stopping estitor");
         }
         return true;
     }

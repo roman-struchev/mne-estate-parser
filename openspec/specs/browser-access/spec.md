@@ -30,8 +30,9 @@ models, safe browsing, sync) and SHALL block ad and analytics domains.
 - **THEN** it downloads next to nothing (tens of KB, not tens of MB)
 
 ### Requirement: Pause between requests
-The system SHALL make at most one request to a site per 1–1.5 s for each source.
+The system SHALL make at most one request to a site per 1–1.5 s for realitica and per 3–4 s for
+estitor (faster, Cloudflare escalates its check).
 
 #### Scenario: BR-4.1 Pages in a row
 - **WHEN** several pages of one source are loaded
-- **THEN** request starts are at least 1 s apart
+- **THEN** request starts are at least 1 s (realitica) or 3 s (estitor) apart

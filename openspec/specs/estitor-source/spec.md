@@ -34,3 +34,7 @@ around the block.
 #### Scenario: ES-3.1 IP blocked
 - **WHEN** Cloudflare answers "Access denied"
 - **THEN** the page is not loaded, an error is logged and nothing is deleted
+
+#### Scenario: ES-3.2 Check does not pass by itself
+- **WHEN** the Cloudflare check is still shown 30 s after opening the page (escalated, interactive)
+- **THEN** the estitor load stops for this run; the browser is not restarted to get a fresh session
