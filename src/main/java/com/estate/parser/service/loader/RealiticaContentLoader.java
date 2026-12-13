@@ -85,6 +85,8 @@ public class RealiticaContentLoader implements IContentLoader {
 
         if (city != null) {
             searches.put("All-Rental", "https://www.realitica.com/index.php?for=DuziNajam&lng=en&opa=" + city);
+            // Sale is not loaded: fewer pages for the WAF to count
+            // searches.put("All-Sale", "https://www.realitica.com/index.php?for=Prodaja&lng=en&opa=" + city);
         }
         for (var element : areasElements) {
             String text = element.text();
@@ -106,8 +108,10 @@ public class RealiticaContentLoader implements IContentLoader {
                 searches.put(current, searchesInternal);
             } else if (city == null) {
                 searches.put(current + "-Rental", "https://www.realitica.com/index.php?for=DuziNajam&lng=en&opa=" + current);
+                // searches.put(current + "-Sale", "https://www.realitica.com/index.php?for=Prodaja&lng=en&opa=" + current);
             } else {
                 searches.put(current + "-Rental", "https://www.realitica.com/index.php?for=DuziNajam&lng=en&opa=" + city + "&cty=" + current);
+                // searches.put(current + "-Sale", "https://www.realitica.com/index.php?for=Prodaja&lng=en&opa=" + city + "&cty=" + current);
             }
         }
         return searches;
