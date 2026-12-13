@@ -48,14 +48,29 @@ public class RealiticaContentLoader implements IContentLoader {
     private List<String> loadAndSaveAll() {
         var searchesByCitiesAndAreas = loadSearchesByCitiesAndAreas(baseUrl + "/rentals/Montenegro/", null);
         var searches = extractFlatSearchUrlList(searchesByCitiesAndAreas);
-        return searches.stream()
-                .map(this::loadIdsBySearch)
-                .flatMap(Collection::stream)
-                .distinct()
-                .map(id -> loadAdAndSave(id, 1))
-                .filter(Objects::nonNull)
-                .map(AdEntity::getSourceId)
-                .toList();
+        // id -> price shown in the search results
+        var prices = new LinkedHashMap<String, String>();
+        searches.forEach(search -> loadIdsBySearch(search).forEach(prices::putIfAbsent));
+        var result = new ArrayList<String>();
+        int unchanged = 0;
+        for (var e : prices.entrySet()) {
+            if (KnownAds.touchIfUnchanged(adRepository, getSourceName(), e.getKey(), e.getValue())) {
+                unchanged++;
+                result.add(e.getKey());
+                continue;
+            }
+            var ad = loadAdAndSave(e.getKey(), 1);
+            if (ad != null) {
+                result.add(ad.getSourceId());
+            }
+        }
+        log.info("{} ads in the search, {} unchanged (page not loaded)", prices.size(), unchanged);
+        return result;
+    }
+
+    // "€1.250" -> "1250", as the ad's page price is stored
+    private static String normalizePrice(String price) {
+        return price == null ? null : price.replace("€", "").replace(".", "").trim();
     }
 
     @Override
@@ -136,15 +151,12 @@ public class RealiticaContentLoader implements IContentLoader {
     }
 
     /**
-     * Load ids of ad from search
-     *
-     * @param urlWithAds
-     * @return
+     * Load ids of ads from a search, with the price shown in the results (null if none)
      */
     @SneakyThrows
-    private HashSet<String> loadIdsBySearch(String urlWithAds) {
+    private Map<String, String> loadIdsBySearch(String urlWithAds) {
         log.info("Start to load by filter: {}", urlWithAds);
-        var ids = new LinkedHashSet<String>();
+        var ids = new LinkedHashMap<String, String>();
 
         int curPage = 0;
         while (curPage >= 0) {
@@ -165,12 +177,21 @@ public class RealiticaContentLoader implements IContentLoader {
                     curPage++;
                 }
 
-                var listIds = adElements.stream()
-                        .map(el -> el.attr("href"))
-                        .filter(link -> link.startsWith("https://www.realitica.com/en/listing/"))
-                        .map(link -> link.replace("https://www.realitica.com/en/listing/", ""))
-                        .toList();
-                ids.addAll(listIds);
+                for (var el : adElements) {
+                    var link = el.attr("href");
+                    if (!link.startsWith("https://www.realitica.com/en/listing/")) {
+                        continue;
+                    }
+                    // the card text next to the photo: "3 bedrooms, 101 m2, <strong>€1.250</strong>"
+                    var card = el.parent().nextElementSibling();
+                    var price = card == null ? null : card.select("strong").stream()
+                            .map(Element::text)
+                            .filter(t -> t.contains("€"))
+                            .findFirst()
+                            .map(RealiticaContentLoader::normalizePrice)
+                            .orElse(null);
+                    ids.putIfAbsent(link.replace("https://www.realitica.com/en/listing/", ""), price);
+                }
             } catch (BlockedException e) {
                 throw e;
             } catch (Exception e) {
@@ -284,7 +305,7 @@ public class RealiticaContentLoader implements IContentLoader {
             }
             adEntity.setCity(attributesMap.get("District"));
             adEntity.setLocation(attributesMap.get("Location"));
-            adEntity.setPrice(attributesMap.get("Price") != null ? attributesMap.get("Price").replace("€", "").replace(".", "").trim() : null);
+            adEntity.setPrice(normalizePrice(attributesMap.get("Price")));
             adEntity.setBedrooms(attributesMap.get("Bedrooms"));
             adEntity.setSize(attributesMap.get("Living Area") != null ? StringUtils.strip(attributesMap.get("Living Area"), "m").trim() : null);
             adEntity.setLastModified(lastModified == null ? null : lastModified.atStartOfDay());

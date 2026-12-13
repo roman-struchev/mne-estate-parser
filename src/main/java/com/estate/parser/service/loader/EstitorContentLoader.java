@@ -55,13 +55,28 @@ public class EstitorContentLoader implements IContentLoader {
                 searches.add(baseUrl + "/me-en/real-estates/purpose-" + purpose + "/city-" + city.trim().toLowerCase());
             }
         }
-        return searches.stream()
-                .map(this::loadIdsBySearch)
-                .flatMap(Collection::stream)
-                .map(id -> loadAdAndSave(id, 1))
-                .filter(Objects::nonNull)
-                .map(AdEntity::getSourceId)
-                .toList();
+        // ad url -> price shown in the search results
+        var prices = new LinkedHashMap<String, String>();
+        searches.forEach(search -> loadIdsBySearch(search).forEach(prices::putIfAbsent));
+        var result = new ArrayList<String>();
+        int unchanged = 0;
+        for (var e : prices.entrySet()) {
+            if (KnownAds.touchIfUnchanged(adRepository, getSourceName(), idOf(e.getKey()), e.getValue())) {
+                unchanged++;
+                result.add(idOf(e.getKey()));
+                continue;
+            }
+            var ad = loadAdAndSave(e.getKey(), 1);
+            if (ad != null) {
+                result.add(ad.getSourceId());
+            }
+        }
+        log.info("{} ads in the search, {} unchanged (page not loaded)", prices.size(), unchanged);
+        return result;
+    }
+
+    private static String idOf(String url) {
+        return url.replaceAll(".*/id-(\\d+)/?$", "$1");
     }
 
     @Override
@@ -81,10 +96,13 @@ public class EstitorContentLoader implements IContentLoader {
         return attributesMap != null && attributesMap.isEmpty();
     }
 
+    /**
+     * Load ad urls from a search, with the price shown in the results (null if none)
+     */
     @SneakyThrows
-    private HashSet<String> loadIdsBySearch(String urlWithAds) {
+    private Map<String, String> loadIdsBySearch(String urlWithAds) {
         log.info("Start to load by filter: {}", urlWithAds);
-        var links = new LinkedHashSet<String>();
+        var links = new LinkedHashMap<String, String>();
 
         int curPage = 1;
         while (curPage >= 1) {
@@ -105,13 +123,34 @@ public class EstitorContentLoader implements IContentLoader {
                     curPage++;
                 }
 
-                adElements.forEach(el -> links.add(baseUrl + el.attr("href")));
+                var prices = searchPrices(pageDoc);
+                adElements.forEach(el -> {
+                    var link = baseUrl + el.attr("href");
+                    links.putIfAbsent(link, prices.get(idOf(link)));
+                });
             } catch (Exception e) {
                 log.error("Can't load page with ad, goes to sleep 1s: {}", urlWithAds, e);
                 Thread.sleep(1000);
             }
         }
         return links;
+    }
+
+    // id -> price from the search page's JSON-LD: an Offer per ad with its url and price
+    private static Map<String, String> searchPrices(Document pageDoc) {
+        var prices = new HashMap<String, String>();
+        try {
+            for (var script : pageDoc.select("script[type=application/ld+json]")) {
+                for (var node : new ObjectMapper().readTree(script.html()).path("@graph")) {
+                    if (node.path("@type").isString() && "Offer".equals(node.path("@type").asString()) && node.hasNonNull("price")) {
+                        prices.put(idOf(node.path("url").asText()), node.path("price").asText().replaceAll("[^\\d]", ""));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Can't read prices from the search page {}: {}", pageDoc.location(), e.getMessage());
+        }
+        return prices;
     }
 
     @SneakyThrows
@@ -176,7 +215,7 @@ public class EstitorContentLoader implements IContentLoader {
     }
 
     private AdEntity loadAdAndSave(String url, int repeats) {
-        var id = url.replaceAll(".*/id-(\\d+)", "$1");
+        var id = idOf(url);
 
         try {
             if (repeats < 0) {
