@@ -20,7 +20,7 @@ public class LoaderService {
     private final AdRepository adRepository;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
-    @Scheduled(cron = "0 0 0 * * *")
+    @Scheduled(cron = "0 0 0 * * *", zone = "Europe/Podgorica") // every day at 00:00 Montenegro time
     public void load() {
         if (!running.compareAndSet(false, true)) {
             log.warn("Loader is already running, skip");

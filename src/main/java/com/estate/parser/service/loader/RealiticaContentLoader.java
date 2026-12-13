@@ -355,9 +355,9 @@ public class RealiticaContentLoader implements IContentLoader {
                 return jsonpGetWrapper(url, attempts - 1);
             }
 
-            Map<String, Object> response = Selenide.executeAsyncJavaScript(FETCH_SCRIPT, url);
-            int status = ((Number) response.get("status")).intValue();
-            var html = (String) response.get("body");
+            var response = BrowserPages.fetch(url);
+            int status = response.status();
+            var html = response.body();
 
             // No WAF cookie yet or it expired: pass the check again by opening the page
             if (status == 202 || isChallenge(html)) {
@@ -386,7 +386,7 @@ public class RealiticaContentLoader implements IContentLoader {
                 Thread.sleep(5_000);
                 return jsonpGetWrapper(url, attempts - 1);
             }
-            return Jsoup.parse(html, (String) response.get("url"));
+            return Jsoup.parse(html, response.url());
         } catch (WebDriverException e) {
             log.warn("Browser failed on {}, restarting it (attempts left: {}): {}", url, attempts - 1, e.getClass().getSimpleName());
             Selenide.closeWebDriver();
@@ -394,14 +394,6 @@ public class RealiticaContentLoader implements IContentLoader {
             return jsonpGetWrapper(url, attempts - 1);
         }
     }
-
-    // fetch() from the open realitica tab: same origin, so the WAF cookie goes along; redirects are followed
-    private static final String FETCH_SCRIPT = """
-            const done = arguments[arguments.length - 1];
-            fetch(arguments[0], {credentials: 'include'})
-                .then(r => r.text().then(body => done({status: r.status, url: r.url, body: body})))
-                .catch(e => done({status: -1, url: '', body: String(e)}));
-            """;
 
     // Open the page in the tab: the WAF check solves itself and sets its cookie
     @SneakyThrows

@@ -35,6 +35,10 @@ public class EstitorContentLoader implements IContentLoader {
     @Value("${estitor.url:https://estitor.com}")
     private String baseUrl;
 
+    // City slugs as in estitor's URLs (city-podgorica)
+    @Value("${estitor.cities:podgorica,danilovgrad}")
+    private List<String> cities;
+
     @Override
     public List<String> loadAndSave() {
         try {
@@ -45,10 +49,12 @@ public class EstitorContentLoader implements IContentLoader {
     }
 
     private List<String> loadAndSaveAll() {
-        var searches = List.of(
-                baseUrl + "/me-en/real-estates/purpose-rent",
-                baseUrl + "/me-en/real-estates/purpose-sale"
-        );
+        var searches = new ArrayList<String>();
+        for (var purpose : List.of("rent", "sale")) {
+            for (var city : cities) {
+                searches.add(baseUrl + "/me-en/real-estates/purpose-" + purpose + "/city-" + city.trim().toLowerCase());
+            }
+        }
         return searches.stream()
                 .map(this::loadIdsBySearch)
                 .flatMap(Collection::stream)
@@ -84,7 +90,7 @@ public class EstitorContentLoader implements IContentLoader {
         while (curPage >= 1) {
             try {
                 var url = urlWithAds + (curPage > 1 ? "/page-" + curPage : "");
-                var pageDoc = jsoupGet(url, 3);
+                var pageDoc = jsoupGet(url, LOAD_ATTEMPTS);
                 if (pageDoc == null) {
                     log.error("Failed to load page {} of {}, stopping", curPage, urlWithAds);
                     break;
@@ -117,7 +123,7 @@ public class EstitorContentLoader implements IContentLoader {
 
         try {
             log.info("Loading ad {}", url);
-            var doc = jsoupGet(url, 3);
+            var doc = jsoupGet(url, LOAD_ATTEMPTS);
             if (doc == null) {
                 return null;
             }
@@ -265,10 +271,16 @@ public class EstitorContentLoader implements IContentLoader {
     private static final long RATE_LIMIT_JITTER_MS = 500;
     private static final long CHALLENGE_TIMEOUT_MS = 30_000;
 
+    // the first page of a session also spends one on passing the Cloudflare check
+    private static final int LOAD_ATTEMPTS = 4;
+
     /**
-     * Load a page in the browser (estitor.com is behind Cloudflare, a plain HTTP client gets 403).
-     * The returned document's location is the browser's final URL (after redirects).
-     * Null if the page could not be loaded, including when Cloudflare denies this IP.
+     * Load a page through the browser (estitor.com is behind Cloudflare, a plain HTTP client gets 403).
+     * The browser passes the Cloudflare check once by opening a page; then pages are fetched from that tab with
+     * fetch(), which carries the Cloudflare cookie and downloads only the HTML.
+     * A 404 page is returned as is: past the last search page and for a removed ad estitor answers "Page Not Found".
+     * The document's location is the final URL (after redirects). Null if the page could not be loaded,
+     * including when Cloudflare denies this IP.
      */
     @SneakyThrows
     private synchronized Document jsoupGet(String url, int attempts) {
@@ -284,37 +296,62 @@ public class EstitorContentLoader implements IContentLoader {
         lastRequestTime = System.currentTimeMillis();
 
         try {
-            Selenide.open(url);
-            // The Cloudflare check ("Just a moment...") solves itself in a real browser
-            var html = WebDriverRunner.source();
-            long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
-            while (isChallenge(html) && System.currentTimeMillis() < deadline) {
-                Thread.sleep(250);
-                html = WebDriverRunner.source();
-            }
-            if (isChallenge(html)) {
-                log.warn("Cloudflare check not passed for {}, restarting browser (attempts left: {})", url, attempts - 1);
-                Selenide.closeWebDriver();
+            if (!WebDriverRunner.hasWebDriverStarted() || !WebDriverRunner.url().startsWith(baseUrl)) {
+                if (!passChallenge(url)) {
+                    return null;
+                }
                 return jsoupGet(url, attempts - 1);
             }
+
+            var response = BrowserPages.fetch(url);
+            var html = response.body();
             // Cloudflare "Access denied": this IP is blocked, retrying won't help
             if (html.contains("cf-error-details")) {
-                log.error("Cloudflare denies access to {} from this IP: '{}'", url, Selenide.title());
+                log.error("Cloudflare denies access to {} from this IP", url);
                 return null;
             }
-            var chromeError = BrowserPages.chromeErrorCode(html);
-            if (chromeError != null) {
-                log.warn("{} for {}, retrying (attempts left: {})", chromeError, url, attempts - 1);
-                Thread.sleep(3_000);
+            // No Cloudflare cookie yet or it expired: pass the check again by opening the page
+            if (isChallenge(html)) {
+                log.info("Cloudflare check for {}, passing it in the browser (attempts left: {})", url, attempts - 1);
+                if (!passChallenge(url)) {
+                    return null;
+                }
                 return jsoupGet(url, attempts - 1);
             }
-            return Jsoup.parse(html, WebDriverRunner.url());
+            if (response.status() != 200 && response.status() != 404) {
+                log.warn("HTTP {} for {}, retrying (attempts left: {})", response.status(), url, attempts - 1);
+                Thread.sleep(5_000);
+                return jsoupGet(url, attempts - 1);
+            }
+            return Jsoup.parse(html, response.url());
         } catch (WebDriverException e) {
             log.warn("Browser failed on {}, restarting it (attempts left: {}): {}", url, attempts - 1, e.getClass().getSimpleName());
             Selenide.closeWebDriver();
             Thread.sleep(5_000);
             return jsoupGet(url, attempts - 1);
         }
+    }
+
+    // Open the page in the tab: the Cloudflare check solves itself and sets its cookie.
+    // false = Cloudflare denies this IP
+    @SneakyThrows
+    private boolean passChallenge(String url) {
+        Selenide.open(url);
+        var html = WebDriverRunner.source();
+        long deadline = System.currentTimeMillis() + CHALLENGE_TIMEOUT_MS;
+        while (isChallenge(html) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(250);
+            html = WebDriverRunner.source();
+        }
+        if (html.contains("cf-error-details")) {
+            log.error("Cloudflare denies access to {} from this IP: '{}'", url, Selenide.title());
+            return false;
+        }
+        if (isChallenge(html)) {
+            log.warn("Cloudflare check not passed for {}, restarting browser", url);
+            Selenide.closeWebDriver();
+        }
+        return true;
     }
 
     // Cloudflare check page; matched by markup, its title depends on the browser language.

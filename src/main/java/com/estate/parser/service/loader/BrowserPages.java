@@ -1,19 +1,27 @@
 package com.estate.parser.service.loader;
 
-import java.util.regex.Pattern;
+import com.codeborne.selenide.Selenide;
+
+import java.util.Map;
 
 final class BrowserPages {
     private BrowserPages() {
     }
 
-    private static final Pattern CHROME_ERROR_CODE = Pattern.compile("\"errorCode\":\"([^\"]*)\"");
+    record Response(int status, String url, String body) {
+    }
 
-    // Chrome's own error page (HTTP error with an empty body, network error): returns its code, or null for a real page
-    static String chromeErrorCode(String html) {
-        if (!html.contains("main-frame-error") && !html.contains("\"errorCode\"")) {
-            return null;
-        }
-        var m = CHROME_ERROR_CODE.matcher(html);
-        return m.find() && !m.group(1).isEmpty() ? m.group(1) : "Chrome error page";
+    // fetch() from the open tab: same origin, so the site's anti-bot cookie goes along, and only the HTML
+    // comes down (no scripts, ads or images). Redirects are followed; status -1 = network error
+    private static final String FETCH_SCRIPT = """
+            const done = arguments[arguments.length - 1];
+            fetch(arguments[0], {credentials: 'include'})
+                .then(r => r.text().then(body => done({status: r.status, url: r.url, body: body})))
+                .catch(e => done({status: -1, url: '', body: String(e)}));
+            """;
+
+    static Response fetch(String url) {
+        Map<String, Object> r = Selenide.executeAsyncJavaScript(FETCH_SCRIPT, url);
+        return new Response(((Number) r.get("status")).intValue(), (String) r.get("url"), (String) r.get("body"));
     }
 }
