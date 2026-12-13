@@ -171,6 +171,8 @@ public class RealiticaContentLoader implements IContentLoader {
                         .map(link -> link.replace("https://www.realitica.com/en/listing/", ""))
                         .toList();
                 ids.addAll(listIds);
+            } catch (BlockedException e) {
+                throw e;
             } catch (Exception e) {
                 log.error("Can't load page {} of {}, stopping: {}", curPage + 1, urlWithAds, e.getMessage());
                 break;
@@ -227,6 +229,8 @@ public class RealiticaContentLoader implements IContentLoader {
                 }
             }
             return attributesMap;
+        } catch (BlockedException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Can't load ad {}", id, e);
             return null;
@@ -289,6 +293,8 @@ public class RealiticaContentLoader implements IContentLoader {
             log.info("Save stun {}", id);
 
             return adEntity;
+        } catch (BlockedException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Can't save stun {}", id, e);
             return null;
@@ -350,6 +356,10 @@ public class RealiticaContentLoader implements IContentLoader {
                 Thread.sleep(250);
                 html = WebDriverRunner.source();
             }
+            // A CAPTCHA means the WAF has flagged us: stop the whole run instead of hammering it
+            if (isChallenge(html) && html.toLowerCase().contains("captcha")) {
+                throw new BlockedException("realitica asks for a CAPTCHA on " + url + ", stopping");
+            }
             if (isChallenge(html)) {
                 log.warn("WAF challenge not solved for {}, restarting browser (attempts left: {})", url, attempts - 1);
                 Selenide.closeWebDriver();
@@ -385,6 +395,12 @@ public class RealiticaContentLoader implements IContentLoader {
             Selenide.closeWebDriver();
             Thread.sleep(5_000);
             return jsonpGetWrapper(url, attempts - 1);
+        }
+    }
+
+    static class BlockedException extends RuntimeException {
+        BlockedException(String message) {
+            super(message);
         }
     }
 
