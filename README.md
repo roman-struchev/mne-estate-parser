@@ -8,7 +8,7 @@ The are several sources of ads:
 Sources can be extended by adding a new parser implementation
 
 # Web
-The project available by https://estate.struchev.site
+The project available by https://estate.struchev.com
 
 # Run locally
 ### Using gradlew
